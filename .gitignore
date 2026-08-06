@@ -1,0 +1,30 @@
+*.pyc
+__pycache__/
+output/
+
+# Project-local Python dependencies and upstream source checkouts
+.deps/
+vendor/
+
+# Generated media and runtime artifacts
+*.part
+
+# Python caches and local tooling
+*.pyo
+*.pyd
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment and editor files
+.env
+.env.*
+.DS_Store
+.vscode/
+.idea/
+
+# Temporary files
+*.log
+*.tmp
+*.swp
