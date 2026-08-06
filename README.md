@@ -5,22 +5,22 @@ The project uses the local checkpoint `/lpai/models/MiniMaxAI__MiniMax-H3/26-08-
 ## Install
 
 ```bash
-cd /root/minimaxH3
+cd /root/minimax-H3-PPU
 bash install_dependencies.sh
 ```
 
-The installer exports the specified proxy variables before accessing the network. It checks out fixed Diffusers and Transformers commits and installs version-pinned ordinary dependencies only inside `.deps/`; it does not replace the Ali PPU system packages.
+The installer exports the specified proxy variables before accessing the network. It checks out fixed Diffusers and Transformers commits, then installs `peft==0.18.0` and other H3-only dependencies inside `.deps/`; it does not replace the Ali PPU system packages. `peft==0.18.0` is pinned because it is compatible with the checked-out Transformers revision and meets the local Diffusers requirement.
 
 ## Validate
 
 ```bash
-CUDA_VISIBLE_DEVICES=2,3 python3 minimax_h3_infer.py --task t2va --check
+CUDA_VISIBLE_DEVICES=0,1 python3 minimax_h3_infer.py --task t2va --check
 ```
 
 ## Generate
 
 ```bash
-CUDA_VISIBLE_DEVICES=2,3 python3 minimax_h3_infer.py \
+CUDA_VISIBLE_DEVICES=0,1 python3 minimax_h3_infer.py \
   --task t2va --duration 5 --height 544 --width 960 \
   --prompt 'integrated_multimodal_description: A red fox trots through a snowy pine forest. overall_soundscape: Soft snow crunches under the fox.'
 ```
@@ -28,7 +28,7 @@ CUDA_VISIBLE_DEVICES=2,3 python3 minimax_h3_infer.py \
 For a long Context-IR prompt, save it as UTF-8 text and pass its file path instead:
 
 ```bash
-CUDA_VISIBLE_DEVICES=2,3 python3 minimax_h3_infer.py \
+CUDA_VISIBLE_DEVICES=0,1 python3 minimax_h3_infer.py \
   --task t2va --duration 5 --height 544 --width 960 \
   --prompt-file prompts/fox.txt
 ```
