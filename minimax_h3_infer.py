@@ -140,6 +140,28 @@ def load_local_components(pipeline: ModularPipeline, model_path: Path) -> None:
     pipeline.load_components(dtype=torch.bfloat16, local_files_only=True)
 
 
+def load_pipeline(model_path: Path, workflow: str, device: str, reserve_memory: str) -> ModularPipeline:
+    manager = ComponentsManager()
+    manager.enable_auto_cpu_offload(device=device, memory_reserve_margin=reserve_memory)
+    pipeline = ModularPipeline.from_pretrained(str(model_path), workflow=workflow, components_manager=manager)
+    load_local_components(pipeline, model_path)
+    return pipeline
+
+
+def save_results(results: dict[str, object], destination: Path) -> None:
+    encode_video(
+        results["videos"][0],
+        fps=FPS,
+        output_path=str(destination),
+        audio=results["audio"][0],
+        audio_sample_rate=results["sampling_rate"],
+    )
+
+
+def run_inference(pipeline: ModularPipeline, args: argparse.Namespace, destination: Path) -> None:
+    save_results(pipeline(**build_request(args)), destination)
+
+
 def main() -> None:
     args = parse_args()
     validate_runtime(args.model_path)
@@ -152,18 +174,8 @@ def main() -> None:
         f"minimax_h3_{args.task}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
     )
     destination.parent.mkdir(parents=True, exist_ok=True)
-    manager = ComponentsManager()
-    manager.enable_auto_cpu_offload(device=args.device, memory_reserve_margin=args.reserve_memory)
-    pipeline = ModularPipeline.from_pretrained(str(args.model_path), workflow=args.task, components_manager=manager)
-    load_local_components(pipeline, args.model_path)
-    results = pipeline(**build_request(args))
-    encode_video(
-        results["videos"][0],
-        fps=FPS,
-        output_path=str(destination),
-        audio=results["audio"][0],
-        audio_sample_rate=results["sampling_rate"],
-    )
+    pipeline = load_pipeline(args.model_path, args.task, args.device, args.reserve_memory)
+    run_inference(pipeline, args, destination)
     print(f"Saved {destination}")
 
 
