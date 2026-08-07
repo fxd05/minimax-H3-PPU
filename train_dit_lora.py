@@ -96,6 +96,12 @@ def args() -> argparse.Namespace:
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume", type=Path)
+    parser.add_argument(
+        "--gradient-checkpointing",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable transformer gradient checkpointing to reduce activation memory.",
+    )
     parser.add_argument("--dry-run", action="store_true")
     value = parser.parse_args()
     if value.prepare_cache and value.manifest is None:
@@ -327,7 +333,8 @@ def train(value: argparse.Namespace, device: torch.device) -> None:
     transformer = MiniMaxH3Transformer3DModel.from_pretrained(
         str(value.model_path), subfolder="transformer_ref", local_files_only=True, torch_dtype=torch.bfloat16
     ).to(device).train()
-    if hasattr(transformer, "enable_gradient_checkpointing"):
+    gradient_checkpointing_enabled = value.gradient_checkpointing and hasattr(transformer, "enable_gradient_checkpointing")
+    if gradient_checkpointing_enabled:
         transformer.enable_gradient_checkpointing()
     trainable = attach_lora(transformer, value)
     optimizer = torch.optim.AdamW(trainable, lr=value.lr, weight_decay=value.weight_decay)
@@ -337,6 +344,7 @@ def train(value: argparse.Namespace, device: torch.device) -> None:
         set_peft_model_state_dict(transformer, state["adapter"])
         optimizer.load_state_dict(state["optimizer"])
         step_start = int(state["step"])
+    print("Gradient checkpointing: " + ("enabled" if gradient_checkpointing_enabled else "disabled"), flush=True)
     if value.dry_run:
         print(f"dry run successful: {len(files)} cache samples, resume step={step_start}")
         return

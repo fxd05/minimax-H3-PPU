@@ -104,7 +104,8 @@ def train(value, runtime: Runtime) -> None:
     transformer = base.MiniMaxH3Transformer3DModel.from_pretrained(
         str(value.model_path), subfolder="transformer_ref", local_files_only=True, torch_dtype=torch.bfloat16
     ).to(runtime.device).train()
-    if hasattr(transformer, "enable_gradient_checkpointing"):
+    gradient_checkpointing_enabled = value.gradient_checkpointing and hasattr(transformer, "enable_gradient_checkpointing")
+    if gradient_checkpointing_enabled:
         transformer.enable_gradient_checkpointing()
     trainable = base.attach_lora(transformer, value)
     optimizer = torch.optim.AdamW(trainable, lr=value.lr, weight_decay=value.weight_decay)
@@ -125,6 +126,8 @@ def train(value, runtime: Runtime) -> None:
         find_unused_parameters=True,
         gradient_as_bucket_view=True,
     )
+    if runtime.is_main:
+        print(f"Gradient checkpointing: {'enabled' if gradient_checkpointing_enabled else 'disabled'}", flush=True)
     if value.dry_run:
         if runtime.is_main:
             print(f"DDP dry run successful: world_size={runtime.world_size}, cache samples={len(files)}, resume step={step_start}")
