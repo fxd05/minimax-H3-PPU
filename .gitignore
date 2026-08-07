@@ -1,6 +1,8 @@
 *.pyc
 __pycache__/
 output/
+cache/
+episode*
 
 # Project-local Python dependencies and upstream source checkouts
 .deps/

@@ -57,7 +57,7 @@ from transformers import AutoProcessor, AutoTokenizer, Qwen3VLForConditionalGene
 FPS, AUDIO_FPS, AUDIO_CHANNELS, AUDIO_DIM = 24, 40, 2, 32
 MEAN, STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
 KEYFRAME_SEED, KEYFRAME_T = 42, 0.999
-CACHE_FORMAT = "minimax-h3-ppu-world-lora-v1"
+CACHE_FORMAT = "minimax-h3-ppu-world-lora-v2"
 DEFAULT_TARGETS = ("to_q", "to_k", "to_v", "to_out.0")
 
 
@@ -75,11 +75,11 @@ def args() -> argparse.Namespace:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prepare-cache", action="store_true")
     mode.add_argument("--train", action="store_true")
-    parser.add_argument("--model-path", type=Path, required=True)
+    parser.add_argument("--model-path", type=Path, default="/lpai/models/MiniMaxAI__MiniMax-H3/26-08-03-0635")
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--cache-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path)
-    parser.add_argument("--height", type=int, default=352)
+    parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--frames", type=int, default=124, help="Must be 17*n+5.")
     parser.add_argument("--device", default="cuda:0")
@@ -148,8 +148,10 @@ def manifest(path: Path) -> list[Sample]:
 def resize_video(frames: np.ndarray, count: int, height: int, width: int) -> np.ndarray:
     if frames.ndim != 4 or frames.shape[-1] != 3 or not frames.shape[0]:
         raise ValueError(f"Expected non-empty RGB frames, received {tuple(frames.shape)}")
-    indices = np.rint(np.linspace(0, frames.shape[0] - 1, count)).astype(np.int64)
-    pixels = torch.from_numpy(np.ascontiguousarray(frames[indices])).permute(0, 3, 1, 2).float()
+    if frames.shape[0] < count:
+        raise ValueError(f"Video has {frames.shape[0]} frames but training requires {count}")
+    # Use the leading contiguous clip for both Ref2VA conditioning and GT supervision.
+    pixels = torch.from_numpy(np.ascontiguousarray(frames[:count])).permute(0, 3, 1, 2).float()
     pixels = F.interpolate(pixels, size=(height, width), mode="bilinear", align_corners=False)
     return pixels.clamp(0, 255).round().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
 
@@ -316,6 +318,10 @@ def save(output_dir: Path, transformer, optimizer, step: int, value: argparse.Na
 
 
 def train(value: argparse.Namespace, device: torch.device) -> None:
+    torch.manual_seed(value.seed)
+    torch.cuda.manual_seed_all(value.seed)
+    random.seed(value.seed)
+    np.random.seed(value.seed)
     files = cache_files(value.cache_dir)
     validate(cache(files[0]))
     transformer = MiniMaxH3Transformer3DModel.from_pretrained(
@@ -334,8 +340,6 @@ def train(value: argparse.Namespace, device: torch.device) -> None:
     if value.dry_run:
         print(f"dry run successful: {len(files)} cache samples, resume step={step_start}")
         return
-    torch.manual_seed(value.seed)
-    random.seed(value.seed)
     for step in range(step_start + 1, value.max_steps + 1):
         if (step - 1) % len(files) == 0:
             random.shuffle(files)
