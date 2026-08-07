@@ -3,6 +3,7 @@ __pycache__/
 output/
 cache/
 episode*
+cache*
 
 # Project-local Python dependencies and upstream source checkouts
 .deps/

@@ -155,7 +155,9 @@ def resize_video(frames: np.ndarray, count: int, height: int, width: int) -> np.
     if frames.ndim != 4 or frames.shape[-1] != 3 or not frames.shape[0]:
         raise ValueError(f"Expected non-empty RGB frames, received {tuple(frames.shape)}")
     if frames.shape[0] < count:
-        raise ValueError(f"Video has {frames.shape[0]} frames but training requires {count}")
+        # Repeat the last frame until the clip reaches the required length.
+        repeats = count - frames.shape[0]
+        frames = np.concatenate([frames, np.repeat(frames[-1:], repeats, axis=0)], axis=0)
     # Use the leading contiguous clip for both Ref2VA conditioning and GT supervision.
     pixels = torch.from_numpy(np.ascontiguousarray(frames[:count])).permute(0, 3, 1, 2).float()
     pixels = F.interpolate(pixels, size=(height, width), mode="bilinear", align_corners=False)

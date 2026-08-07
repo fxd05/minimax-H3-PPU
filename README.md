@@ -25,6 +25,16 @@ CUDA_VISIBLE_DEVICES=0,1 python3 minimax_h3_infer.py \
   --prompt 'integrated_multimodal_description: A red fox trots through a snowy pine forest. overall_soundscape: Soft snow crunches under the fox.'
 ```
 
+Use `--frames` (or `--num-frames`) to set the total generated video frames exactly. H3 requires a value of `17 * n + 5`, from 5 through 345; this setting overrides `--duration`:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python3 minimax_h3_infer.py \
+  --task ref2va --frames 124 --height 352 --width 640 \
+  --prompt-file prompt.txt \
+  --reference image:/data/current.png \
+  --reference video:/data/history.mp4
+```
+
 For a long Context-IR prompt, save it as UTF-8 text and pass its file path instead:
 
 ```bash
@@ -112,9 +122,25 @@ The training process loads only `transformer_ref`, enables gradient checkpointin
 
 Use `--dry-run` with `--train` to validate cached shapes and LoRA target matching before taking an optimizer step.
 
+### Generate with a trained LoRA
+
+The inference CLI can load either `adapter-XXXXXX.safetensors` or `checkpoint-XXXXXX.pt` produced by this trainer. The matching `adapter_config.json` is found automatically when it is next to the checkpoint; use `--lora-config` to provide it from another directory. These LoRAs are trained only for the `Ref2VA` `transformer_ref` partition, so combine them with `--task ref2va` and image/video references.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python3 minimax_h3_infer.py \
+  --task ref2va --lora-path runs/world-lora/adapter-001000.safetensors \
+  --frames 124 --height 352 --width 640 \
+  --prompt-file prompt.txt \
+  --reference image:/data/current.png \
+  --reference video:/data/history.mp4 \
+  --output output/world_rollout.mp4
+```
+
+`--finetune-checkpoint` is an alias for `--lora-path`; it accepts a resumable `checkpoint-XXXXXX.pt` directly.
+
 ### Scope and limitations
 
 - This path is **video-only**: it preserves native audio rows in the H3 sequence but does not apply audio loss because the manifest does not contain paired target audio. The adapter is for visual world-model rollouts, not audio generation.
 - The first frame is supplied as a Ref2VA image reference, rather than an FL2VA keyframe, because the requested conditioning combines an image and a reference video in one native Ref2VA sequence.
 - The script intentionally resizes references to the target rollout canvas to provide fixed robot-world context geometry. This differs from generic H3 image-reference inference, which can use a larger image-reference canvas.
-- This repository's inference CLI does not yet expose an argument to load the saved LoRA. The adapter files are saved independently so inference integration can be added without changing the base checkpoint or current inference behavior.
+- The inference CLI loads these adapters only for `--task ref2va`, because the trainer fine-tunes the Ref2VA `transformer_ref` partition rather than the T2VA/FL2VA transformer.

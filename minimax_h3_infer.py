@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 LOCAL_DEPS = PROJECT_ROOT / ".deps"
@@ -23,6 +25,9 @@ from diffusers.modular_pipelines.minimax_h3 import (
 )
 from diffusers.utils import load_image
 from diffusers.utils.export_utils import encode_video
+from peft import LoraConfig
+from peft.utils import set_peft_model_state_dict
+from safetensors.torch import load_file as load_safetensors
 
 DEFAULT_MODEL_PATH = Path("/lpai/models/MiniMaxAI__MiniMax-H3/26-08-03-0635")
 FPS = 24
@@ -39,12 +44,31 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model-path", type=Path, default=DEFAULT_MODEL_PATH)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--duration", type=float, default=5.0)
+    parser.add_argument(
+        "--frames",
+        "--num-frames",
+        dest="frames",
+        type=int,
+        help="Total generated video frames. Must be 17*n+5 and between 5 and 345; overrides --duration.",
+    )
     parser.add_argument("--height", type=int)
     parser.add_argument("--width", type=int)
     parser.add_argument("--steps", type=int, default=30)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--reserve-memory", default="12GB")
+    parser.add_argument(
+        "--lora-path",
+        "--finetune-checkpoint",
+        dest="lora_path",
+        type=Path,
+        help="Ref2VA LoRA adapter (.safetensors) or training checkpoint (.pt) from train_dit_lora.py.",
+    )
+    parser.add_argument(
+        "--lora-config",
+        type=Path,
+        help="LoRA configuration JSON; defaults to adapter_config.json next to --lora-path.",
+    )
     parser.add_argument("--image", type=Path, help="First keyframe for fl2va.")
     parser.add_argument("--last-image", type=Path, help="Last keyframe for fl2va.")
     parser.add_argument(
@@ -63,7 +87,11 @@ def validate_runtime(model_path: Path) -> None:
         raise RuntimeError("No PPU is exposed through torch.cuda.")
 
 
-def requested_frames(duration: float) -> int:
+def requested_frames(duration: float, frames: int | None) -> int:
+    if frames is not None:
+        if not 5 <= frames <= MAX_ALIGNED_FRAMES or frames % 17 != 5:
+            raise ValueError("--frames must be 17*n+5 and between 5 and 345.")
+        return frames
     if not 5.0 <= duration <= 15.0:
         raise ValueError("--duration must be between 5 and 15 seconds.")
     frames = round(duration * FPS)
@@ -109,7 +137,7 @@ def build_request(args: argparse.Namespace) -> dict[str, object]:
         raise ValueError("--height and --width must each be multiples of 32.")
     request: dict[str, object] = {
         "prompt": resolve_prompt(args),
-        "num_frames": requested_frames(args.duration),
+        "num_frames": requested_frames(args.duration, args.frames),
         "num_inference_steps": args.steps,
         "generator": torch.Generator().manual_seed(args.seed),
         "output": OUTPUT_KEYS,
@@ -148,6 +176,59 @@ def load_pipeline(model_path: Path, workflow: str, device: str, reserve_memory: 
     return pipeline
 
 
+def load_lora_state(path: Path) -> dict[str, torch.Tensor]:
+    if not path.is_file():
+        raise FileNotFoundError(f"LoRA checkpoint does not exist: {path}")
+    if path.suffix == ".safetensors":
+        return load_safetensors(str(path), device="cpu")
+    state: Any = torch.load(path, map_location="cpu", weights_only=False)
+    if not isinstance(state, dict) or not isinstance(state.get("adapter"), dict):
+        raise ValueError("Unsupported LoRA checkpoint; expected adapter-*.safetensors or checkpoint-*.pt from train_dit_lora.py.")
+    return state["adapter"]
+
+
+def load_lora_config(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        raise FileNotFoundError(f"LoRA configuration does not exist: {path}")
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Invalid LoRA configuration JSON: {path}") from error
+    required = ("rank", "alpha", "dropout", "targets")
+    missing = [name for name in required if name not in config]
+    if missing:
+        raise ValueError(f"LoRA configuration is missing: {', '.join(missing)}")
+    return config
+
+
+def load_finetuned_lora(pipeline: ModularPipeline, args: argparse.Namespace) -> None:
+    if args.lora_path is None:
+        return
+    if args.task != "ref2va":
+        raise ValueError("The train_dit_lora.py checkpoint is trained for Ref2VA; use --task ref2va with --lora-path.")
+    config_path = args.lora_config or args.lora_path.parent / "adapter_config.json"
+    config = load_lora_config(config_path)
+    targets = [target.strip() for target in str(config["targets"]).split(",") if target.strip()]
+    if not targets:
+        raise ValueError("LoRA configuration has no target modules.")
+    transformer = pipeline.transformer_ref
+    if transformer is None:
+        raise RuntimeError("Ref2VA transformer was not loaded; cannot apply the LoRA checkpoint.")
+    transformer.add_adapter(
+        LoraConfig(
+            r=int(config["rank"]),
+            lora_alpha=float(config["alpha"]),
+            lora_dropout=float(config["dropout"]),
+            target_modules=targets,
+            inference_mode=True,
+        )
+    )
+    incompatible = set_peft_model_state_dict(transformer, load_lora_state(args.lora_path))
+    if incompatible.unexpected_keys:
+        raise ValueError(f"LoRA checkpoint has unexpected keys: {sorted(incompatible.unexpected_keys)}")
+    print(f"Loaded Ref2VA LoRA: {args.lora_path} (config: {config_path})")
+
+
 def save_results(results: dict[str, object], destination: Path) -> None:
     encode_video(
         results["videos"][0],
@@ -164,6 +245,8 @@ def run_inference(pipeline: ModularPipeline, args: argparse.Namespace, destinati
 
 def main() -> None:
     args = parse_args()
+    if args.lora_path is not None and args.task != "ref2va":
+        raise ValueError("The train_dit_lora.py checkpoint is trained for Ref2VA; use --task ref2va with --lora-path.")
     validate_runtime(args.model_path)
     if args.check:
         pipeline = ModularPipeline.from_pretrained(str(args.model_path), workflow=args.task)
@@ -175,6 +258,7 @@ def main() -> None:
     )
     destination.parent.mkdir(parents=True, exist_ok=True)
     pipeline = load_pipeline(args.model_path, args.task, args.device, args.reserve_memory)
+    load_finetuned_lora(pipeline, args)
     run_inference(pipeline, args, destination)
     print(f"Saved {destination}")
 
