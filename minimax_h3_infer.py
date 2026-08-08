@@ -51,8 +51,8 @@ def parse_args() -> argparse.Namespace:
         type=int,
         help="Total generated video frames. Must be 17*n+5 and between 5 and 345; overrides --duration.",
     )
-    parser.add_argument("--height", type=int)
-    parser.add_argument("--width", type=int)
+    parser.add_argument("--height", type=int,default=480)
+    parser.add_argument("--width", type=int,default=640)
     parser.add_argument("--steps", type=int, default=30)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda")

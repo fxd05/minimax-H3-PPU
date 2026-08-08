@@ -1,0 +1,1 @@
+In a fixed robotic workspace, generate a rigid, physically consistent embodied robotic arm. The arm maintains high stability with no deformation and enters the frame to pick the bottle with ridges near base head-up using the left arm

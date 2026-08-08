@@ -111,8 +111,11 @@ CUDA_VISIBLE_DEVICES=0 python3 train_dit_lora.py --train \
   --cache-dir cache/world \
   --output-dir runs/world-lora \
   --model-path /lpai/models/MiniMaxAI__MiniMax-H3/26-08-03-0635 \
-  --rank 16 --alpha 32 --lr 1e-5 --max-steps 1000
+  --rank 16 --alpha 32 --lr 1e-5 --max-steps 1000 \
+  --gradient-accumulation-steps 4
 ```
+
+`--gradient-accumulation-steps` defaults to `1`. `--max-steps` remains the number of optimizer updates, so each update processes that many micro-batches. With DDP, the effective global batch size is `world_size * gradient_accumulation_steps`, because each micro-batch has size one per rank.
 
 The training process loads only `transformer_ref`, enables gradient checkpointing when the installed model supports it, and saves:
 

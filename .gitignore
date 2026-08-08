@@ -4,6 +4,8 @@ output/
 cache/
 episode*
 cache*
+run*
+onefit/
 
 # Project-local Python dependencies and upstream source checkouts
 .deps/

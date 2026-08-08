@@ -92,8 +92,14 @@ def args() -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--max-steps", type=int, default=1000)
+    parser.add_argument(
+        "--gradient-accumulation-steps",
+        type=int,
+        default=1,
+        help="Number of micro-batches to accumulate per optimizer update.",
+    )
     parser.add_argument("--save-every", type=int, default=100)
-    parser.add_argument("--log-every", type=int, default=10)
+    parser.add_argument("--log-every", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume", type=Path)
     parser.add_argument(
@@ -112,6 +118,8 @@ def args() -> argparse.Namespace:
         parser.error("--height and --width must be multiples of 32")
     if value.frames < 5 or value.frames % 17 != 5:
         parser.error("--frames must be 17*n+5 and at least 5")
+    if value.gradient_accumulation_steps < 1:
+        parser.error("--gradient-accumulation-steps must be at least 1")
     return value
 
 
@@ -347,45 +355,58 @@ def train(value: argparse.Namespace, device: torch.device) -> None:
         optimizer.load_state_dict(state["optimizer"])
         step_start = int(state["step"])
     print("Gradient checkpointing: " + ("enabled" if gradient_checkpointing_enabled else "disabled"), flush=True)
+    print(f"Gradient accumulation steps: {value.gradient_accumulation_steps}", flush=True)
     if value.dry_run:
         print(f"dry run successful: {len(files)} cache samples, resume step={step_start}")
         return
     for step in range(step_start + 1, value.max_steps + 1):
-        if (step - 1) % len(files) == 0:
-            random.shuffle(files)
-        item = cache(files[(step - 1) % len(files)])
-        validate(item)
-        condition_rows = torch.cat([
-            patchify_video_latents(latent.to(device, torch.float32), (1, 2, 2)) for latent in item["condition_latents"]
-        ])
-        condition_rows = KEYFRAME_T * condition_rows + (1 - KEYFRAME_T) * torch.randn_like(condition_rows)
-        clean_rows = item["target_video_rows"].to(device, torch.float32)
-        noise_rows = torch.randn_like(clean_rows)
-        uniform = torch.empty((), device=device).uniform_(0.02, 0.98)
-        sigma_video, sigma_audio = shifted_sigma(uniform, 12.0), shifted_sigma(uniform, 3.0)
-        video_t, audio_t = 1 - sigma_video, 1 - sigma_audio
-        video_rows = torch.cat([condition_rows, video_t * clean_rows + sigma_video * noise_rows]).unsqueeze(0)
-        audio_rows = torch.randn((item["audio_indices"].numel(), AUDIO_DIM), device=device).unsqueeze(0)
-        timestep, timestep_indices = MiniMaxH3SetTimestepsStep.build_row_timesteps(
-            item["video_indices"], item["audio_indices"], item["num_condition_video_rows"], item["num_condition_audio_rows"],
-            item["text_indices"].numel(), float(video_t), float(audio_t), KEYFRAME_T, 1.0,
-        )
-        video_prediction, _ = transformer(
-            hidden_states=video_rows, audio_hidden_states=audio_rows,
-            encoder_hidden_states=item["prompt_embeds"].to(device).unsqueeze(0),
-            timestep=timestep.to(device), timestep_indices=timestep_indices.to(device),
-            token_tags=item["token_tags"].to(device), position_ids=item["position_ids"].to(device),
-            video_indices=item["video_indices"].to(device), audio_indices=item["audio_indices"].to(device),
-            text_indices=item["text_indices"].to(device), return_dict=False,
-        )
-        prediction = video_prediction[:, item["num_condition_video_rows"]:]
-        loss = F.mse_loss(prediction, (clean_rows - noise_rows).to(prediction.dtype).unsqueeze(0))
         optimizer.zero_grad(set_to_none=True)
-        loss.backward()
+        accumulated_loss = 0.0
+        sample_id = ""
+        sigma_video_value = 0.0
+        for accumulation_step in range(value.gradient_accumulation_steps):
+            micro_step = (step - 1) * value.gradient_accumulation_steps + accumulation_step
+            if micro_step % len(files) == 0:
+                random.shuffle(files)
+            item = cache(files[micro_step % len(files)])
+            validate(item)
+            condition_rows = torch.cat([
+                patchify_video_latents(latent.to(device, torch.float32), (1, 2, 2)) for latent in item["condition_latents"]
+            ])
+            condition_rows = KEYFRAME_T * condition_rows + (1 - KEYFRAME_T) * torch.randn_like(condition_rows)
+            clean_rows = item["target_video_rows"].to(device, torch.float32)
+            noise_rows = torch.randn_like(clean_rows)
+            uniform = torch.empty((), device=device).uniform_(0.02, 0.98)
+            sigma_video, sigma_audio = shifted_sigma(uniform, 12.0), shifted_sigma(uniform, 3.0)
+            video_t, audio_t = 1 - sigma_video, 1 - sigma_audio
+            video_rows = torch.cat([condition_rows, video_t * clean_rows + sigma_video * noise_rows]).unsqueeze(0)
+            audio_rows = torch.randn((item["audio_indices"].numel(), AUDIO_DIM), device=device).unsqueeze(0)
+            timestep, timestep_indices = MiniMaxH3SetTimestepsStep.build_row_timesteps(
+                item["video_indices"], item["audio_indices"], item["num_condition_video_rows"], item["num_condition_audio_rows"],
+                item["text_indices"].numel(), float(video_t), float(audio_t), KEYFRAME_T, 1.0,
+            )
+            video_prediction, _ = transformer(
+                hidden_states=video_rows, audio_hidden_states=audio_rows,
+                encoder_hidden_states=item["prompt_embeds"].to(device).unsqueeze(0),
+                timestep=timestep.to(device), timestep_indices=timestep_indices.to(device),
+                token_tags=item["token_tags"].to(device), position_ids=item["position_ids"].to(device),
+                video_indices=item["video_indices"].to(device), audio_indices=item["audio_indices"].to(device),
+                text_indices=item["text_indices"].to(device), return_dict=False,
+            )
+            prediction = video_prediction[:, item["num_condition_video_rows"]:]
+            loss = F.mse_loss(prediction, (clean_rows - noise_rows).to(prediction.dtype).unsqueeze(0))
+            (loss / value.gradient_accumulation_steps).backward()
+            accumulated_loss += loss.detach().float().item()
+            sample_id = item["sample_id"]
+            sigma_video_value = sigma_video.item()
         torch.nn.utils.clip_grad_norm_(trainable, 1.0)
         optimizer.step()
         if step == 1 or step % value.log_every == 0:
-            print(f"step={step} loss={loss.detach().float().item():.6f} sigma_video={sigma_video.item():.4f} sample={item['sample_id']}", flush=True)
+            print(
+                f"step={step} loss={accumulated_loss / value.gradient_accumulation_steps:.6f} "
+                f"sigma_video={sigma_video_value:.4f} sample={sample_id}",
+                flush=True,
+            )
         if step % value.save_every == 0 or step == value.max_steps:
             print(f"saved {save(value.output_dir, transformer, optimizer, step, value)}", flush=True)
 
