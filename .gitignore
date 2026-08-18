@@ -37,3 +37,8 @@ vendor/
 *.log
 *.tmp
 *.swp
+
+# Regenerable training data (kept out of git)
+/log
+/white.jsonl
+/worldarena_robotwin_train_tra.jsonl
