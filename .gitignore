@@ -8,6 +8,8 @@ runs/
 traj-test/
 train_p/
 white-mode/
+run*
+onefit/
 
 # Project-local Python dependencies and upstream source checkouts
 .deps/
