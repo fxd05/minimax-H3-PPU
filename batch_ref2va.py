@@ -33,6 +33,7 @@ class WorkerConfig:
     model_path: str
     prompt_file: str
     prompt: str
+    prompt_build_mode: str
     duration: float
     height: int
     width: int
@@ -46,6 +47,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dataset-root", type=Path, default=DEFAULT_DATASET_ROOT)
     parser.add_argument("--model-path", type=Path, default=DEFAULT_MODEL_PATH)
     parser.add_argument("--prompt-file", type=Path, default=PROJECT_ROOT / "prompt.txt")
+    parser.add_argument(
+        "--prompt-build-mode",
+        choices=("raw", "h3_ir"),
+        default="raw",
+        help="Transform the prompt with h3_prompt.py before Ref2VA generation; defaults to raw input.",
+    )
     parser.add_argument("--output-dir", type=Path, default=PROJECT_ROOT / "output" / "ref2va_batch")
     parser.add_argument("--gpus", default="0,1", help="Physical PPU indices, separated by commas.")
     parser.add_argument("--episodes", help="Comma-separated episode names to run, for example: episode0,episode17.")
@@ -140,6 +147,8 @@ def command_for(job: Job, args: argparse.Namespace) -> list[str]:
         args.reserve_memory,
         "--prompt-file",
         str(Path(args.prompt_file).expanduser().resolve()),
+        "--prompt-build-mode",
+        args.prompt_build_mode,
         "--reference",
         f"image:{job.image}",
         "--reference",
@@ -154,7 +163,9 @@ def build_request_args(job: Job, config: WorkerConfig) -> argparse.Namespace:
         task="ref2va",
         prompt=config.prompt,
         prompt_file=None,
+        prompt_build_mode=config.prompt_build_mode,
         duration=config.duration,
+        frames=None,
         height=config.height,
         width=config.width,
         steps=config.steps,
@@ -289,6 +300,7 @@ def main() -> int:
         model_path=str(args.model_path.expanduser().resolve()),
         prompt_file=str(Path(args.prompt_file).expanduser().resolve()),
         prompt=prompt,
+        prompt_build_mode=args.prompt_build_mode,
         duration=args.duration,
         height=args.height,
         width=args.width,

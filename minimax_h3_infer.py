@@ -29,6 +29,8 @@ from peft import LoraConfig
 from peft.utils import set_peft_model_state_dict
 from safetensors.torch import load_file as load_safetensors
 
+from h3_prompt import build_prompt as build_ref2va_prompt
+
 DEFAULT_MODEL_PATH = Path("/lpai/models/MiniMaxAI__MiniMax-H3/26-08-03-0635")
 FPS = 24
 OUTPUT_KEYS = ["videos", "audio", "sampling_rate"]
@@ -41,6 +43,12 @@ def parse_args() -> argparse.Namespace:
     prompt_group = parser.add_mutually_exclusive_group()
     prompt_group.add_argument("--prompt", help="H3 Context-IR prompt used for generation.")
     prompt_group.add_argument("--prompt-file", type=Path, help="UTF-8 text file containing the H3 Context-IR prompt.")
+    parser.add_argument(
+        "--prompt-build-mode",
+        choices=("raw", "h3_ir"),
+        default="raw",
+        help="Transform the input prompt with h3_prompt.py before generation; defaults to raw input.",
+    )
     parser.add_argument("--model-path", type=Path, default=DEFAULT_MODEL_PATH)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--duration", type=float, default=5.0)
@@ -51,8 +59,8 @@ def parse_args() -> argparse.Namespace:
         type=int,
         help="Total generated video frames. Must be 17*n+5 and between 5 and 345; overrides --duration.",
     )
-    parser.add_argument("--height", type=int)
-    parser.add_argument("--width", type=int)
+    parser.add_argument("--height", type=int,default=480)
+    parser.add_argument("--width", type=int,default=640)
     parser.add_argument("--steps", type=int, default=30)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda")
@@ -102,7 +110,7 @@ def requested_frames(duration: float, frames: int | None) -> int:
     return aligned
 
 
-def build_references(items: list[str]) -> list[object]:
+def build_references(items: list[str], max_video_frames: int) -> list[object]:
     factories = {
         "image": MiniMaxH3ImageReference,
         "video": MiniMaxH3VideoReference,
@@ -114,7 +122,18 @@ def build_references(items: list[str]) -> list[object]:
         path = Path(path_text)
         if not separator or kind not in factories or not path.is_file():
             raise ValueError(f"Invalid --reference {item!r}; use image:PATH, video:PATH, or audio:PATH.")
-        references.append(factories[kind].from_file(str(path)))
+        reference = factories[kind].from_file(str(path))
+        if kind == "video" and reference.frames.shape[0] > max_video_frames:
+            original_frames = reference.frames.shape[0]
+            reference = MiniMaxH3VideoReference(
+                frames=reference.frames[:max_video_frames],
+                fps=reference.fps,
+            )
+            print(
+                f"Trimmed video reference {path} from {original_frames} to {max_video_frames} frames.",
+                flush=True,
+            )
+        references.append(reference)
     return references
 
 
@@ -127,7 +146,7 @@ def resolve_prompt(args: argparse.Namespace) -> str:
         prompt = args.prompt
     if not prompt:
         raise ValueError("Provide --prompt or a non-empty UTF-8 --prompt-file.")
-    return prompt
+    return build_ref2va_prompt(prompt, mode=args.prompt_build_mode)
 
 
 def build_request(args: argparse.Namespace) -> dict[str, object]:
@@ -135,9 +154,10 @@ def build_request(args: argparse.Namespace) -> dict[str, object]:
         raise ValueError("--height and --width must be provided together.")
     if args.height is not None and (args.height % 32 or args.width % 32):
         raise ValueError("--height and --width must each be multiples of 32.")
+    frames = requested_frames(args.duration, args.frames)
     request: dict[str, object] = {
         "prompt": resolve_prompt(args),
-        "num_frames": requested_frames(args.duration, args.frames),
+        "num_frames": frames,
         "num_inference_steps": args.steps,
         "generator": torch.Generator().manual_seed(args.seed),
         "output": OUTPUT_KEYS,
@@ -155,7 +175,7 @@ def build_request(args: argparse.Namespace) -> dict[str, object]:
     elif args.task == "ref2va":
         if args.image or args.last_image:
             raise ValueError("--image and --last-image are only supported by --task fl2va.")
-        request["references"] = build_references(args.reference)
+        request["references"] = build_references(args.reference, frames)
     elif args.image or args.last_image or args.reference:
         raise ValueError("t2va accepts text only; use fl2va or ref2va for media conditioning.")
     return request

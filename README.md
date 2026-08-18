@@ -35,6 +35,17 @@ CUDA_VISIBLE_DEVICES=0 python3 minimax_h3_infer.py \
   --reference video:/data/history.mp4
 ```
 
+For Ref2VA robot-world instructions, add `--prompt-build-mode h3_ir` to transform the supplied `--prompt` or `--prompt-file` with `h3_prompt.py` before it is passed to the model. The default `raw` mode leaves the input unchanged:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python3 minimax_h3_infer.py \
+  --task ref2va --frames 124 --height 352 --width 640 \
+  --prompt 'The robot enters the frame to pick up the bottle and place it in the dustbin.' \
+  --prompt-build-mode h3_ir \
+  --reference image:/data/current.png \
+  --reference video:/data/history.mp4
+```
+
 For a long Context-IR prompt, save it as UTF-8 text and pass its file path instead:
 
 ```bash
@@ -54,6 +65,8 @@ Run all discoverable `episode*` directories with one persistent worker per PPU. 
 ```bash
 python3 batch_ref2va.py --dry-run
 python3 batch_ref2va.py --gpus 0,1
+# Apply h3_prompt.py before each Ref2VA request.
+python3 batch_ref2va.py --gpus 0,1 --prompt-build-mode h3_ir
 ```
 
 Outputs are written atomically to `output/ref2va_batch/episodeN.mp4`; per-episode logs are in `output/ref2va_batch/logs/`. Existing non-empty outputs are skipped, so rerunning the command resumes unfinished episodes without mistaking an interrupted partial render for a completed video. Use `--overwrite` to regenerate them.
@@ -99,10 +112,20 @@ CUDA_VISIBLE_DEVICES=0 python3 train_dit_lora.py --prepare-cache \
   --manifest data/train.jsonl \
   --cache-dir cache/world \
   --model-path /lpai/models/MiniMaxAI__MiniMax-H3/26-08-03-0635 \
-  --height 352 --width 640 --frames 124
+  --height 352 --width 640 --frames 124 \
+  --prompt-build-mode h3_ir
 ```
 
-Existing cache files are retained, so the command can be rerun after an interruption.
+### Prompt processing and cache compatibility
+
+Use the same `--prompt-build-mode` for cache preparation, training, and Ref2VA inference:
+
+- `raw` (default) embeds each manifest `instruction` unchanged.
+- `h3_ir` transforms each instruction with `h3_prompt.py` before Qwen3-VL text embeddings are cached.
+
+The cache stores its prompt mode. Existing cache files with a missing or different mode are rebuilt automatically during `--prepare-cache`; do not set `SKIP_CACHE=1` when switching modes. Match the inference call to the training cache mode, for example `--prompt-build-mode h3_ir`.
+
+Existing compatible cache files are retained, so the command can be rerun after an interruption.
 
 ### Train the DiT LoRA
 
@@ -111,16 +134,49 @@ CUDA_VISIBLE_DEVICES=0 python3 train_dit_lora.py --train \
   --cache-dir cache/world \
   --output-dir runs/world-lora \
   --model-path /lpai/models/MiniMaxAI__MiniMax-H3/26-08-03-0635 \
-  --rank 16 --alpha 32 --lr 1e-5 --max-steps 1000
+  --rank 16 --alpha 32 --lr 1e-5 --max-steps 1000 \
+  --gradient-accumulation-steps 4 \
+  --prompt-build-mode h3_ir \
+  --lr-scheduler cosine --warmup-steps 100 --min-lr-ratio 0.1
 ```
+
+`--gradient-accumulation-steps` defaults to `1`. `--max-steps` remains the number of optimizer updates, so each update processes that many micro-batches. With DDP, the effective global batch size is `world_size * gradient_accumulation_steps`, because each micro-batch has size one per rank.
+
+Learning-rate scheduling is optional. `--lr-scheduler constant` is the default and preserves the original fixed-`--lr` behavior. For cosine decay, use `--lr-scheduler cosine`; `--warmup-steps` applies a linear warmup and `--min-lr-ratio` sets the final LR as a fraction of `--lr`. The recommended 1,000-step starting point is `--warmup-steps 100 --min-lr-ratio 0.1`.
 
 The training process loads only `transformer_ref`, enables gradient checkpointing when the installed model supports it, and saves:
 
 - `adapter-XXXXXX.safetensors`: LoRA weights only.
-- `checkpoint-XXXXXX.pt`: LoRA weights plus optimizer state for `--resume`.
-- `adapter_config.json`: rank, alpha, dropout, and target modules.
+- `checkpoint-XXXXXX.pt`: LoRA weights plus optimizer and LR-scheduler state for `--resume`.
+- `adapter_config.json`: LoRA and LR-scheduler configuration.
 
-Use `--dry-run` with `--train` to validate cached shapes and LoRA target matching before taking an optimizer step.
+Use `--dry-run` with `--train` to validate cached shapes, prompt-mode compatibility, and LoRA target matching before taking an optimizer step.
+
+### Multi-node cache and training
+
+On every LPAI node, use the combined launcher. Its `--prompt-build-mode` argument is consumed once and propagated to both distributed cache preparation and DDP training:
+
+```bash
+MANIFEST=data/train.jsonl \
+CACHE_DIR=cache/world \
+OUTPUT_DIR=runs/world-lora-multinode \
+bash run_lora_multinode.sh \
+  --prompt-build-mode h3_ir \
+  --lr 1e-5 --lr-scheduler cosine --warmup-steps 100 --min-lr-ratio 0.1 \
+  --max-steps 1000
+```
+
+Set `SKIP_CACHE=1` only when the shared cache was already prepared with the same `--prompt-build-mode`.
+
+During stage 1, `run_lora_multinode.sh` starts `gpu_keepalive.py` on local odd-numbered PPUs (`1`, `3`, …). It continuously performs a small BF16 matrix multiplication so the platform sees active GPU compute while retaining roughly 6 MiB of persistent tensor memory per PPU. The processes are terminated automatically when cache preparation finishes, fails, or is interrupted. Tune it with environment variables:
+
+```bash
+GPU_KEEPALIVE=0                 # Disable keepalive.
+GPU_KEEPALIVE_MATRIX_SIZE=1024  # Default matrix dimension; increase for more compute.
+GPU_KEEPALIVE_SLEEP_MS=5        # Default delay between matmuls; decrease for more occupancy.
+```
+
+Keepalive shares each even PPU with its cache worker, so raising the matrix size or lowering the delay can slow cache preparation.
 
 ### Generate with a trained LoRA
 
@@ -131,6 +187,7 @@ CUDA_VISIBLE_DEVICES=0 python3 minimax_h3_infer.py \
   --task ref2va --lora-path runs/world-lora/adapter-001000.safetensors \
   --frames 124 --height 352 --width 640 \
   --prompt-file prompt.txt \
+  --prompt-build-mode h3_ir \
   --reference image:/data/current.png \
   --reference video:/data/history.mp4 \
   --output output/world_rollout.mp4
@@ -144,3 +201,8 @@ CUDA_VISIBLE_DEVICES=0 python3 minimax_h3_infer.py \
 - The first frame is supplied as a Ref2VA image reference, rather than an FL2VA keyframe, because the requested conditioning combines an image and a reference video in one native Ref2VA sequence.
 - The script intentionally resizes references to the target rollout canvas to provide fixed robot-world context geometry. This differs from generic H3 image-reference inference, which can use a larger image-reference canvas.
 - The inference CLI loads these adapters only for `--task ref2va`, because the trainer fine-tunes the Ref2VA `transformer_ref` partition rather than the T2VA/FL2VA transformer.
+
+python minimax_h3_infer.py --prompt "In a fixed robotic workspace, generate a rigid, physically consistent embodied robotic arm. The arm maintains high stability with no deformation and enters the frame to pick the bottle with ridges near base head-up using the left arm" --task ref2va --output 900.mp4 --frames 124 --lora-path runs/world-lora-ddp/checkpoint-000900.pt --reference image:train/frame1.jpg --reference video:train/tra.mp4
+
+
+ffmpeg -i dif.mp4 -vf "fps=10,scale=640:-1" dif-700.gif

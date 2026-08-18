@@ -4,6 +4,10 @@ output/
 cache/
 episode*
 cache*
+runs/
+traj-test/
+train_p/
+white-mode/
 
 # Project-local Python dependencies and upstream source checkouts
 .deps/
